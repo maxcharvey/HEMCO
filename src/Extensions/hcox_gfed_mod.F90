@@ -165,6 +165,8 @@ MODULE HCOX_GFED_MOD
    !=================================================================
    REAL(hp)                       :: VerticalInjectFrac
    INTEGER                        :: VerticalInjectLevels
+   LOGICAL                        :: UseGFASProfile = .FALSE.
+   REAL(hp), ALLOCATABLE          :: GFASWeights(:,:,:)
    REAL(hp), POINTER              :: SpcArr3D(:,:,:) => NULL()
 
    !=================================================================
@@ -211,6 +213,7 @@ CONTAINS
     USE HCO_EmisList_Mod, ONLY : HCO_GetPtr
     USE HCO_FluxArr_MOD,  ONLY : HCO_EmisAdd
     USE HCOX_FIRE_INJECTION_MOD, ONLY : HCOX_FireInject_Apply
+    USE HCOX_FINN_PROFILE_KERNEL_MOD, ONLY : FINN_Normalize, FINN_Allocate
 !
 ! !INPUT/OUTPUT PARAMETERS:
 !
@@ -228,7 +231,8 @@ CONTAINS
 ! !LOCAL VARIABLES:
 !
     LOGICAL, SAVE       :: FIRST = .TRUE.
-    INTEGER             :: N, M
+    INTEGER             :: N, M, I, J, ProfileStatus
+    REAL(hp)            :: ReferenceColumn(HcoState%NZ)
     REAL(hp), POINTER   :: TmpPtr(:,:)
     CHARACTER(LEN=63)   :: MSG
     CHARACTER(LEN=255)  :: LOC
@@ -324,6 +328,31 @@ CONTAINS
     !-----------------------------------------------------------------
     ! Calculate emissions for defined species
     !-----------------------------------------------------------------
+    IF ( Inst%UseGFASProfile ) THEN
+       IF ( ExtState%GFAS > 0 .OR. ExtState%FINNv25 > 0 ) THEN
+          CALL HCO_ERROR( 'GFED auxiliary GFAS profiles require GFED as the only fire extension', RC, THISLOC=LOC )
+          RETURN
+       ENDIF
+       Inst%GFASWeights = 0.0_hp
+       CALL HCO_EvalFld( HcoState, 'GFED_GFAS_REFERENCE', Inst%GFASWeights, RC )
+       IF ( RC /= HCO_SUCCESS ) RETURN
+       DO J = 1, HcoState%NY
+          DO I = 1, HcoState%NX
+             ReferenceColumn = Inst%GFASWeights(I,J,:)
+             CALL FINN_Normalize( ReferenceColumn, Inst%GFASWeights(I,J,:), ProfileStatus )
+             SELECT CASE ( ProfileStatus )
+             CASE ( 0 )
+                ! The prepared GFAS column supplies shape only.
+             CASE ( 1 )
+                ! A valid zero-support column uses the GFED surface allocation.
+                Inst%GFASWeights(I,J,1) = 1.0_hp
+             CASE DEFAULT
+                CALL HCO_ERROR( 'Invalid GFED auxiliary GFAS profile', RC, THISLOC=LOC )
+                RETURN
+             END SELECT
+          ENDDO
+       ENDDO
+    ENDIF
     DO N = 1, Inst%nSpc
 
        ! Continue if species not defined
@@ -465,11 +494,24 @@ CONTAINS
        ! Always supply a 3-D array: HEMCO does not populate 3-D diagnostics
        ! from its 2-D emission interface. The explicit 0/0 control places
        ! the entire column in level 1 without accessing PBL fields.
-       CALL HCOX_FireInject_Apply( HcoState, ExtState, SpcArr,           &
-                                   Inst%VerticalInjectFrac,               &
-                                   Inst%VerticalInjectLevels,             &
-                                   Inst%SpcArr3D, 'GFED', RC )
-       IF ( RC /= HCO_SUCCESS ) RETURN
+       IF ( Inst%UseGFASProfile ) THEN
+          DO J = 1, HcoState%NY
+             DO I = 1, HcoState%NX
+                CALL FINN_Allocate( SpcArr(I,J), Inst%GFASWeights(I,J,:), &
+                                    Inst%SpcArr3D(I,J,:), ProfileStatus )
+                IF ( ProfileStatus /= 0 ) THEN
+                   CALL HCO_ERROR( 'Cannot allocate GFED flux to GFAS profile', RC, THISLOC=LOC )
+                   RETURN
+                ENDIF
+             ENDDO
+          ENDDO
+       ELSE
+          CALL HCOX_FireInject_Apply( HcoState, ExtState, SpcArr,           &
+                                     Inst%VerticalInjectFrac,               &
+                                     Inst%VerticalInjectLevels,             &
+                                     Inst%SpcArr3D, 'GFED', RC )
+          IF ( RC /= HCO_SUCCESS ) RETURN
+       ENDIF
 
        CALL HCO_EmisAdd( HcoState, Inst%SpcArr3D, Inst%HcoIDs(N),        &
                          RC, ExtNr=Inst%ExtNr )
@@ -786,6 +828,26 @@ CONTAINS
     CALL HCOX_FireInject_Validate( Inst%VerticalInjectFrac,              &
                                   Inst%VerticalInjectLevels, 'GFED', RC )
     IF ( RC /= HCO_SUCCESS ) RETURN
+
+    CALL GetExtOpt( HcoState%Config, Inst%ExtNr, 'GFED_GFAS_PROFILE', &
+                    OptValBool=Inst%UseGFASProfile, FOUND=FOUND, RC=RC )
+    IF ( RC /= HCO_SUCCESS ) RETURN
+    IF ( .NOT. FOUND ) Inst%UseGFASProfile = .FALSE.
+    IF ( Inst%UseGFASProfile ) THEN
+       IF ( Inst%VerticalInjectFrac > 0.0_hp .OR. Inst%VerticalInjectLevels > 0 ) THEN
+          CALL HCO_ERROR( 'GFED_GFAS_PROFILE requires fixed injection controls to be zero', RC )
+          RETURN
+       ENDIF
+       ALLOCATE( Inst%GFASWeights(HcoState%NX,HcoState%NY,HcoState%NZ), STAT=AS )
+       IF ( AS /= 0 ) THEN
+          CALL HCO_ERROR( 'Cannot allocate GFED auxiliary GFAS weights', RC )
+          RETURN
+       ENDIF
+       IF ( HcoState%amIRoot ) THEN
+          CALL HCO_MSG( 'GFED auxiliary GFAS profile enabled; empty columns use surface emissions', &
+                        LUN=HcoState%Config%hcoLogLUN )
+       ENDIF
+    ENDIF
 
     ALLOCATE( Inst%SpcArr3D(HcoState%NX,HcoState%NY,HcoState%NZ), STAT=AS )
     IF ( AS /= 0 ) THEN
